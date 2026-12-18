@@ -1,129 +1,137 @@
 # Inference Budget Gateway
 
-An inspectable inference gateway for consumer AI workloads: route between model tiers, reserve spending before dispatch, cache exact requests within an account, and record token costs and latency.
+Inference gateway with tier routing, budget reservation, account scoped cache, and usage accounting in Python.
 
-**Status:** runnable portfolio prototype. The default provider produces deterministic sample text. Optional live mode forwards requests to an OpenAI-compatible model endpoint. Pricing is illustrative configuration, not a current vendor quote. No GPU speedup, model-quality improvement, user adoption, or production savings are asserted.
+![CI](https://github.com/stack-overflow-survivor/inference-budget-gateway/actions/workflows/ci.yml/badge.svg) ![License](https://img.shields.io/badge/license-MIT-blue) ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+
+**Status:** Working prototype | **Stack:** Python, FastAPI, SQLite | **Run:** `docker compose up`
+
+[Architecture](#system-architecture) · [Capabilities](#core-capabilities) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks-and-evaluation)
 
 ![Gateway browser demo](docs/demo.png)
 
-## The engineering problem
+## System Architecture
 
-Repeated prompts waste inference calls; sending every request to a large model can also waste capacity. But a routing layer must not leak cached responses between users, double-charge retries, or let concurrent requests independently spend the same remaining budget.
+Each request passes account authentication, tier routing, and an account scoped exact cache lookup. On a cache miss the gateway estimates cost, reserves budget inside a SQLite transaction, then calls the provider.
 
-This project makes the control path explicit. It uses conservative input estimates and a transaction to reserve allowance, settles against returned token usage, and keeps reservations when the provider outcome is uncertain.
+The reservation settles against provider reported token usage and the receipt records route, charge, and latency. A provider failure with an uncertain outcome keeps the reservation held and blocks automatic retry.
 
-## Run locally
+```text
+[Client request]
+      |
+      v
+[Account authentication] -> [Tier routing] -> [Exact cache lookup]
+      |                                            |
+      |                                     cache hit
+      v                                            v
+[Budget reservation] -> [Provider call] -> [Settle and receipt]
+      |
+      v
+[SQLite ledger and metrics]
+```
 
-Requires Python 3.11+.
+## Core Capabilities
+
+* **Tier Routing**: Small tier by default, large tier for quality priority, input over 2000 characters, or complexity keywords, with explicit tier override
+* **Budget Reservation**: Per request cost cap and daily account allowance checked and reserved in one transaction before dispatch
+* **Account Scoped Cache**: Exact request fingerprint with five minute expiry, temperature zero only, isolated per account
+* **Idempotent Replay**: Same account and key pair returns the original receipt, and a changed payload returns status 409
+* **Usage Accounting**: Integer nanodollar ledger, settle from provider token counts, metrics with cache hits and latency percentiles
+
+## Tech Stack
+
+| Component | Technology | Purpose |
+| --- | --- | --- |
+| API layer | FastAPI and Pydantic | Request validation and chat completion endpoint |
+| Model layer | Demo provider or OpenAI compatible endpoint | Small and large tier generation |
+| Data and storage | SQLite with write ahead logging | Ledger, cache, reservations, and metrics |
+| Orchestration | Uvicorn and Docker Compose | Local service on port 8012 |
+| Evaluation | Pytest and a synthetic eval script | Control flow tests and routing fixture checks |
+
+## Quickstart
+
+### Prerequisites
+
+* **Python**: Version 3.11 or higher for local runs
+* **Docker**: Optional, with Docker Compose for the container path
+* **Provider key**: Not needed for the default demo provider
+
+### Local setup
+
+1. Clone the repository and enter the project directory:
 
 ```bash
 git clone https://github.com/stack-overflow-survivor/inference-budget-gateway.git
 cd inference-budget-gateway
+```
+
+2. Create an environment and install locked dependencies:
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.lock.txt
+```
+
+3. Start the gateway on port 8012:
+
+```bash
 uvicorn budget_gateway.app:app --host 127.0.0.1 --port 8012
 ```
 
-Open [the local workbench](http://127.0.0.1:8012). Default local-only access key: `local-demo-key`. API documentation: `/docs`.
+4. Open `http://127.0.0.1:8012` and use the default local access key `local-demo-key`. API documentation sits at `/docs`.
 
-1. Run the default prompt and inspect its route and receipt.
-2. Click **Repeat to test cache**: no second provider call, zero new token cost.
-3. Choose **Quality** priority to select the large tier.
-4. Change the key to a second configured account to observe isolated metrics and cache.
-5. Delete stored responses: financial totals remain available.
-
-Container option: `docker compose up --build`. The database uses a persistent named volume. The initial validation did not execute Docker.
-
-## Architecture
-
-```mermaid
-flowchart TD
-    Client[Chat-completion request] --> Auth[Account authentication]
-    Auth --> Router[Explicit tier or complexity heuristic]
-    Router --> Cache[Account-scoped exact cache]
-    Cache --> Reserve[Atomic reservation + idempotency check]
-    Reserve -->|cache miss| Provider[Demo or OpenAI-compatible endpoint]
-    Reserve -->|cache hit| Cached[Stored response]
-    Provider -->|response + usage| Settle[Settle charge and store receipt]
-    Provider -->|failure or cancellation| Hold[Retain uncertain reservation]
-    Cached --> Settle
-    Settle --> Metrics[Account metrics and latency percentiles]
-```
-
-| Decision | Current implementation |
-|---|---|
-| Routing | Small by default; large for quality priority, long input, or complexity keywords; explicit override supported |
-| Cache | Exact request fingerprint + resolved model configuration; account-scoped, five-minute TTL, temperature 0 only |
-| Idempotency | Unique account/key pair; same request replays its receipt; conflicting payload returns 409 |
-| Budget | Per-request estimate cap and daily account allowance; `BEGIN IMMEDIATE` serializes reservations |
-| Accounting | Integer nanodollars internally; settle using provider-reported token usage |
-| Failure handling | Retain reservation on ambiguous provider failure; no automatic retry |
-| Metrics | Completed requests, cache hits, charged amount, held reservations, p50/p95 local gateway duration |
-| Privacy | No raw prompts stored; response content can be purged while preserving accounting metadata |
-
-`priority=cost` currently uses the same complexity rules as `balanced`; it is not an optimization algorithm. Cache reuse is exact, not semantic. There is no learned router, quality guarantee, GPU kernel optimization, or quantization in this project.
-
-## OpenAI-style request
+Container path from the repository root:
 
 ```bash
-curl -s http://127.0.0.1:8012/v1/chat/completions \
-  -H 'Authorization: Bearer local-demo-key' \
-  -H 'Idempotency-Key: example-request-1' \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Summarize this note"}],"max_tokens":128,"max_cost_usd":0.01}'
+docker compose up --build
 ```
 
-The response follows the basic chat-completion envelope and adds `gateway` metadata. This is a **subset** of the OpenAI API: text messages only; no streaming, tool calls, images, logprobs, or full SDK compatibility guarantee. Unsupported model tiers and streaming requests are rejected.
+Configuration variables are documented in `.env.example`. The app reads exported shell variables and does not load a `.env` file on its own. Set `MODEL_BASE_URL`, `SMALL_MODEL`, and `LARGE_MODEL` to forward requests to a real model endpoint.
 
-A caller retry should reuse its `Idempotency-Key`. Without it, each HTTP call is a new request. Cache hits create a new zero-charge receipt; idempotent replays return the original receipt and do not add accounting rows.
+## Benchmarks And Evaluation
 
-## Real inference configuration
+Numbers below come from the checked in synthetic evaluation report at `evals/results.json`. The workload sends six distinct prompts twice in demo mode, so repeats should hit the cache.
 
-```bash
-export API_KEYS='replace-with-a-long-random-key,second-account-key'
-export MODEL_BASE_URL='http://127.0.0.1:8000/v1'
-export SMALL_MODEL='your-small-served-model'
-export LARGE_MODEL='your-large-served-model'
-export MODEL_API_KEY='your-provider-key'
-export DAILY_BUDGET_USD='1'
-uvicorn budget_gateway.app:app --host 127.0.0.1 --port 8012
-```
+| Metric | Baseline | Current System | Notes |
+| --- | --- | --- | --- |
+| Routing fixture matches | Not measured | 12 of 12 | Six prompts sent twice |
+| Cache hits | Not measured | 6 of 12 requests | Every repeat hit the cache |
+| Charged total in USD | Not measured | 0.0001332 | Illustrative prices, demo provider |
+| P50 gateway latency in ms | Not measured | 1.551 | Local demo handling only |
+| P95 gateway latency in ms | Not measured | 1.982 | Local demo handling only |
+| Tests passing | Not measured | 20 of 20 | Pytest run on Python 3.12.3 |
 
-The configured endpoint must serve both model names, or use the same name for both tiers during integration testing. This can be an OpenAI-compatible serving proxy or model server. The adapter is tested with mock HTTP responses; **live vLLM integration has not been exercised** here.
-
-Edit `PRICES` in `budget_gateway/engine.py` to match the chosen deployment. The included small-tier input/output rates correspond to $0.10/$0.40 per million tokens, and large-tier rates to $1/$4. They are deliberately illustrative. Changing pricing or model deployments should invalidate cached receipts operationally.
-
-`.env.example` documents configuration. Export variables yourself; the app does not automatically load `.env`.
-
-## Measured local validation
+Reproduce the evaluation and test suite with:
 
 ```bash
 python -m pytest -q
 python evals/run.py
 ```
 
-Initial local validation: **20 passing tests**. The checked-in [synthetic evaluation](evals/results.json) makes **12 requests** using six distinct prompts repeated once; it records **six cache hits** and **12/12 routing-fixture matches**.
+These figures check control flow on a small fixture. They say nothing about model quality, routing accuracy on real traffic, or savings against a production workload.
 
-These numbers demonstrate the specified control flow on a tiny fixture. They are not general routing accuracy, LLM quality, workload savings, or real-model throughput measurements. Latencies in the JSON report measure local demo handling, exclude response serialization, and are not GPU inference latency.
+## Project Structure
 
-Regression tests cover tenant isolation, system-prompt/parameter cache separation, expiry, sampling bypass, idempotent replay/conflict/in-flight duplication, usage accounting, budget rejection, concurrent reservations, retained reservations on failure, metrics isolation, privacy purging, provider contract mapping, and underestimated-usage reporting.
+```text
+budget_gateway/   API app, routing and ledger engine, provider adapter, auth helpers
+tests/            Pytest suite for cache, budget, idempotency, and accounting behavior
+evals/            Synthetic evaluation script and checked in results report
+web/              Single page browser workbench served by the API
+docs/             Demo image used in this README
+compose.yaml      Container service with a persistent data volume
+Dockerfile        Python 3.12 slim image running Uvicorn on port 8012
+```
 
-CI runs the suite and synthetic evaluation on Python 3.11/3.12. Dependency versions from the clean local validation are recorded in `requirements.lock.txt`.
+## Limits And Next Steps
 
-## Operational boundaries
+* **Routing scope**: Cost priority uses the same heuristic as balanced priority, and cache reuse is exact rather than semantic
+* **Pricing**: Rates in code are illustrative configuration, and input estimates use byte counts rather than a provider tokenizer
+* **Provider scope**: Text messages only, with no streaming, tool calls, or image input, and live endpoint use is tested through mock responses
+* **Storage scope**: SQLite fits local coordination and does not provide a distributed reservation service
+* **Next step one**: Run the gateway against a real model endpoint and record quality, latency, and cost on a labeled workload
+* **Next step two**: Move reservations to PostgreSQL transactions and cache storage to Redis before multi instance use
 
-- **Budget estimates are not hard provider billing caps.** Input estimates use UTF-8 byte counts plus overhead, not the provider's tokenizer. Provider usage can exceed the reservation; the receipt flags this and accounts for the full returned usage. Already-dispatched requests cannot be unspent.
-- Daily accounting uses UTC. In-flight and uncertain reservations from previous days remain held. An operator must reconcile an uncertain request against provider receipts before adjusting it; there is no automatic release or reconciliation UI.
-- No cross-request single-flight cache fill: concurrent identical prompts with different idempotency keys may both call the provider.
-- Cache expiry is lazy. Idempotency response content remains until `DELETE /responses`; accounting metadata and key tombstones remain afterward. Establish scheduled retention before production use.
-- API keys are a prototype account mechanism. Do not expose default demo keys publicly. There is no full user lifecycle, rate limiter, or encrypted storage.
-- SQLite coordinates local processes but does not provide a distributed reservation service. Migration to PostgreSQL transactions and Redis caching is future work.
-- No autonomous external URLs or client-supplied model endpoints. Only the operator-configured provider is called.
-- Tests emit an upstream Starlette/httpx deprecation warning; assertions pass.
+Built by Aravind Kumar. More systems at github.com/stack-overflow-survivor
 
-## Interview walkthrough
-
-Follow `route()` into `Ledger.reserve()` and explain why budget checking and reservation must share a transaction. Demonstrate idempotent replay, cross-account cache separation, and the response-purge accounting invariant. Discuss why a timeout cannot prove the provider did no work, and what real quality/latency evaluations are needed before using heuristic routing in a consumer product.
-
-MIT licensed.
+Part of a public AI engineering portfolio covering serving, agents, retrieval, and evaluation.
