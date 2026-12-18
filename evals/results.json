@@ -1,7 +1,7 @@
 {
   "mode": "deterministic-demo",
   "scope": "Synthetic heuristic-routing and exact-cache workload; no model quality or GPU speed claims",
-  "python": "3.12.4",
+  "python": "3.12.3",
   "routing_fixture_matches": 12,
   "total_requests": 12,
   "metrics": {
@@ -10,8 +10,8 @@
     "cache_hits": 6,
     "charged_usd": 0.0001332,
     "held_reservations_usd": 0.0,
-    "p50_ms": 1.259,
-    "p95_ms": 1.786
+    "p50_ms": 1.551,
+    "p95_ms": 1.982
   },
   "requests": [
     {
